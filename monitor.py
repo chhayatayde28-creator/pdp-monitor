@@ -126,7 +126,7 @@ async () => {
   const step = Math.max(300, Math.floor(window.innerHeight * 0.8));
   for (let y = 0; y < document.documentElement.scrollHeight; y += step) {
     window.scrollTo(0, y);
-    await new Promise(r => setTimeout(r, 120));
+    await new Promise(r => setTimeout(r, 80));
   }
   window.scrollTo(0, document.documentElement.scrollHeight);
   await new Promise(r => setTimeout(r, 400));
@@ -134,9 +134,10 @@ async () => {
 """
 
 
-async def crawl_page(context, url, timeout_ms):
+async def crawl_page(context, url, timeout_ms, blocked=None):
     page = await context.new_page()
     failed_assets = {}  # url -> status / error
+    blocked = blocked if blocked is not None else set()
 
     def on_response(resp):
         try:
@@ -148,7 +149,7 @@ async def crawl_page(context, url, timeout_ms):
 
     def on_failed(req):
         try:
-            if req.resource_type in ("image", "media"):
+            if req.resource_type in ("image", "media") and req.url not in blocked:
                 err = req.failure or "failed"
                 if not re.search(r"ERR_ABORTED|cancel|NS_BINDING_ABORTED", str(err), re.I):  # cancelled ≠ broken
                     failed_assets[req.url] = str(err)
@@ -165,12 +166,12 @@ async def crawl_page(context, url, timeout_ms):
         if resp and resp.status >= 400:
             return result
         try:
-            await page.wait_for_load_state("load", timeout=20000)
+            await page.wait_for_load_state("load", timeout=10000)
         except Exception:
             pass
         await page.evaluate(AUTO_SCROLL)
         try:
-            await page.wait_for_load_state("networkidle", timeout=6000)
+            await page.wait_for_load_state("networkidle", timeout=2500)
         except Exception:
             pass
         result["data"] = await page.evaluate(EXTRACT_JS)
@@ -192,6 +193,23 @@ async def crawl_device(pw, browser, cfg, device_name, urls):
         opts = {"viewport": dcfg["viewport"], "user_agent": UA}
     opts.pop("default_browser_type", None)
     context = await browser.new_context(**opts, locale="en-IN", timezone_id="Asia/Kolkata")
+    # Only the store and Shopify's CDN are needed for the checks. Trackers, chat widgets,
+    # review apps, fonts and videos are skipped — they're most of the load time.
+    site_host = urlparse(cfg["site"]).netloc.replace("www.", "")
+    blocked = set()
+
+    async def route(r):
+        req = r.request
+        host = urlparse(req.url).netloc
+        first_party = host.endswith(site_host) or host.endswith("cdn.shopify.com") or host.endswith("shopifycdn.net") \
+            or host.endswith("shopifycdn.com")
+        if req.resource_type in ("font", "media", "websocket") or not (first_party or req.url.startswith("data:")):
+            blocked.add(req.url)
+            await r.abort()
+        else:
+            await r.continue_()
+    if cfg.get("block_third_party", True):
+        await context.route("**/*", route)
     sem = asyncio.Semaphore(cfg.get("concurrency", 4))
     timeout_ms = cfg.get("page_timeout_seconds", 60) * 1000
     results = {}
@@ -200,10 +218,12 @@ async def crawl_device(pw, browser, cfg, device_name, urls):
     async def one(u):
         nonlocal done
         async with sem:
-            r = await crawl_page(context, u, timeout_ms)
+            t0 = time.time()
+            r = await crawl_page(context, u, timeout_ms, blocked)
             if r["error"] or (r["status"] and r["status"] >= 400 and r["status"] != 404):
                 await asyncio.sleep(3)
-                r = await crawl_page(context, u, timeout_ms)  # one retry
+                r = await crawl_page(context, u, timeout_ms, blocked)  # one retry
+            r["seconds"] = round(time.time() - t0, 1)
             results[u] = r
             done += 1
             if done % 20 == 0 or done == len(urls):
@@ -546,9 +566,15 @@ async def main():
     ap.add_argument("--out", default=str(ROOT / "output"))
     ap.add_argument("--state", default=str(ROOT / "state" / "last_run.json"))
     ap.add_argument("--no-notify", action="store_true")
+    ap.add_argument("--devices", default="", help="comma list, e.g. ios — default: all in config")
+    ap.add_argument("--shard", default="", help="e.g. 2/3 — scan only this slice of the products")
+    ap.add_argument("--raw-out", default="", help="scan only: save raw results to this folder and stop")
+    ap.add_argument("--from-raw", default="", help="skip scanning: build the report from raw files in this folder")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
+    if args.devices:
+        cfg["devices"] = {d: cfg["devices"][d] for d in args.devices.split(",") if d in cfg["devices"]}
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     started = time.time()
@@ -556,31 +582,63 @@ async def main():
 
     headers = {"User-Agent": UA}
     async with aiohttp.ClientSession(headers=headers, max_line_size=65536, max_field_size=65536) as session:
-        urls = await discover(cfg, session)
-        if args.limit:
-            urls = urls[: args.limit]
-        log(f"{len(urls)} product pages to scan on {', '.join(cfg['devices'])}")
-
-        crawls = {}
-        notes = []
-        async with async_playwright() as pw:
-            browsers = {}
-            for device, dcfg in cfg["devices"].items():
-                engine = dcfg.get("browser", "chromium")
-                if engine not in browsers:
-                    try:
-                        launcher = getattr(pw, engine)
-                        browsers[engine] = await launcher.launch(
-                            args=["--disable-dev-shm-usage"] if engine == "chromium" else [])
-                    except Exception as e:
-                        log(f"Couldn't start {engine}: {str(e).splitlines()[0]}")
-                        browsers[engine] = None
-                        notes.append(f"{engine} browser couldn't start — {device} pages weren't scanned this run")
-                log(f"Scanning {device} ({engine})…")
-                crawls[device] = await crawl_device(pw, browsers[engine], cfg, device, urls)
-            for b in browsers.values():
-                if b:
-                    await b.close()
+        crawls, notes = {}, []
+        if args.from_raw:
+            # report job: combine what the parallel scan jobs saved
+            urls_set, scan_secs = set(), []
+            for f in sorted(Path(args.from_raw).rglob("raw-*.json")):
+                part = json.loads(f.read_text())
+                urls_set.update(part["urls"])
+                notes += part.get("notes", [])
+                scan_secs.append(part.get("seconds", 0))
+                for dev, res in part["crawls"].items():
+                    crawls.setdefault(dev, {}).update(res)
+            urls = sorted(urls_set)
+            expected = list(cfg["devices"])
+            for dev in expected:
+                if dev not in crawls:
+                    notes.append(f"{dl(dev)} scan didn't finish — {dl(dev)} pages are missing from this report")
+            cfg["devices"] = {d: cfg["devices"][d] for d in expected if d in crawls} or cfg["devices"]
+            log(f"Loaded {len(urls)} products from {len(scan_secs)} scan parts")
+        else:
+            urls = sorted(await discover(cfg, session))
+            if args.limit:
+                urls = urls[: args.limit]
+            if args.shard:
+                k, n = (int(x) for x in args.shard.split("/"))
+                urls = urls[k - 1::n]
+            log(f"{len(urls)} product pages to scan on {', '.join(cfg['devices'])}")
+            async with async_playwright() as pw:
+                browsers = {}
+                for device, dcfg in cfg["devices"].items():
+                    engine = dcfg.get("browser", "chromium")
+                    if engine not in browsers:
+                        try:
+                            launcher = getattr(pw, engine)
+                            browsers[engine] = await launcher.launch(
+                                args=["--disable-dev-shm-usage"] if engine == "chromium" else [])
+                        except Exception as e:
+                            log(f"Couldn't start {engine}: {str(e).splitlines()[0]}")
+                            browsers[engine] = None
+                            notes.append(f"{engine} browser couldn't start — {dl(device)} pages weren't scanned this run")
+                    log(f"Scanning {device} ({engine})…")
+                    t0 = time.time()
+                    crawls[device] = await crawl_device(pw, browsers[engine], cfg, device, urls)
+                    secs = [r.get("seconds", 0) for r in crawls[device].values()]
+                    if secs:
+                        log(f"  {device}: {len(secs)} pages in {round((time.time() - t0) / 60, 1)} min "
+                            f"(avg {round(sum(secs) / len(secs), 1)}s per page)")
+                for b in browsers.values():
+                    if b:
+                        await b.close()
+            if args.raw_out:
+                rd = Path(args.raw_out)
+                rd.mkdir(parents=True, exist_ok=True)
+                tag = "-".join(cfg["devices"]) + (f"-{args.shard.replace('/', 'of')}" if args.shard else "")
+                (rd / f"raw-{tag}.json").write_text(json.dumps(
+                    {"urls": urls, "crawls": crawls, "notes": notes, "seconds": round(time.time() - started)}))
+                log(f"Saved raw results for {tag}")
+                return
 
         imgs, links = collect_urls(crawls)
         log(f"Checking {len(imgs)} images and {len(links)} links…")
