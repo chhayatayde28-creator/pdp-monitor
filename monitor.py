@@ -1,0 +1,622 @@
+#!/usr/bin/env python3
+"""
+BeastLife product-page monitor.
+
+Opens every product page on desktop and mobile, checks the five PDP sections
+(listing images, flavour/weight swatches, key benefits, lab reports, A+ content),
+plus every other image and link on the page, then writes a report and sends it.
+
+    python monitor.py                 # full run
+    python monitor.py --limit 5       # quick test on 5 products
+    python monitor.py --no-notify     # don't send anything
+"""
+import argparse
+import asyncio
+import csv
+import json
+import os
+import re
+import sys
+import time
+from collections import defaultdict
+from datetime import datetime, timezone, timedelta
+from pathlib import Path
+from urllib.parse import urlparse, urljoin
+import xml.etree.ElementTree as ET
+
+import aiohttp
+import yaml
+from playwright.async_api import async_playwright
+
+import notify
+import report
+from report import dl
+
+ROOT = Path(__file__).parent
+EXTRACT_JS = (ROOT / "extract.js").read_text()
+IST = timezone(timedelta(hours=5, minutes=30))
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/131.0 Safari/537.36 PDP-Monitor")
+
+SECTION_NAMES = {
+    "page": "Page",
+    "gallery": "Listing images",
+    "flavours": "Flavour swatches",
+    "weights": "Weight options",
+    "keyBenefits": "Key benefits",
+    "labReports": "Lab reports",
+    "aplus": "A+ content",
+    "other": "Other images & links",
+}
+
+SKIP_LINK = re.compile(r"^(javascript:|mailto:|tel:|sms:|whatsapp:|#|data:)", re.I)
+
+
+def log(*a):
+    print(datetime.now(IST).strftime("%H:%M:%S"), *a, flush=True)
+
+
+# --------------------------------------------------------------------------- config
+def load_config(path):
+    cfg = yaml.safe_load(Path(path).read_text())
+    cfg["site"] = cfg["site"].rstrip("/")
+    return cfg
+
+
+def checks_for(cfg, url):
+    """Base check settings with any matching per-product overrides applied."""
+    checks = json.loads(json.dumps(cfg["checks"]))
+    for ov in cfg.get("overrides") or []:
+        if ov.get("match") and ov["match"] in url:
+            for k, v in ov.items():
+                if k != "match" and isinstance(v, dict):
+                    checks.setdefault(k, {}).update(v)
+    return checks
+
+
+def handle_of(url):
+    path = urlparse(url).path.rstrip("/").lower()
+    m = re.search(r"/products/([^/?#]+)", path)
+    return m.group(1) if m else path
+
+
+# --------------------------------------------------------------------------- discovery
+async def discover(cfg, session):
+    site = cfg["site"]
+    if cfg.get("only_urls"):
+        return [urljoin(site + "/", u) for u in cfg["only_urls"]]
+    urls = []
+    if cfg.get("discovery", "sitemap") == "sitemap":
+        try:
+            async with session.get(f"{site}/sitemap.xml") as r:
+                root = ET.fromstring(await r.text())
+            ns = {"s": "http://www.sitemaps.org/schemas/sitemap/0.9"}
+            subs = [l.text for l in root.findall(".//s:loc", ns) if "sitemap_products" in l.text]
+            for sm in subs:
+                async with session.get(sm) as r:
+                    sroot = ET.fromstring(await r.text())
+                for u in sroot.findall("./s:url/s:loc", ns):
+                    if "/products/" in u.text:
+                        urls.append(u.text.strip())
+        except Exception as e:  # fall back to products.json
+            log("sitemap failed, using products.json:", e)
+    if not urls:
+        page = 1
+        while True:
+            async with session.get(f"{site}/products.json?limit=250&page={page}") as r:
+                data = await r.json(content_type=None)
+            prods = data.get("products", [])
+            if not prods:
+                break
+            urls += [f"{site}/products/{p['handle']}" for p in prods]
+            page += 1
+    excl = cfg.get("exclude_url_contains") or []
+    seen, out = set(), []
+    for u in urls:
+        if any(x in u for x in excl) or u in seen:
+            continue
+        seen.add(u)
+        out.append(u)
+    return out
+
+
+# --------------------------------------------------------------------------- browser crawl
+AUTO_SCROLL = """
+async () => {
+  const step = Math.max(300, Math.floor(window.innerHeight * 0.8));
+  for (let y = 0; y < document.documentElement.scrollHeight; y += step) {
+    window.scrollTo(0, y);
+    await new Promise(r => setTimeout(r, 120));
+  }
+  window.scrollTo(0, document.documentElement.scrollHeight);
+  await new Promise(r => setTimeout(r, 400));
+}
+"""
+
+
+async def crawl_page(context, url, timeout_ms):
+    page = await context.new_page()
+    failed_assets = {}  # url -> status / error
+
+    def on_response(resp):
+        try:
+            rt = resp.request.resource_type
+            if rt in ("image", "media") and resp.status >= 400:
+                failed_assets[resp.url] = f"HTTP {resp.status}"
+        except Exception:
+            pass
+
+    def on_failed(req):
+        try:
+            if req.resource_type in ("image", "media"):
+                err = req.failure or "failed"
+                if not re.search(r"ERR_ABORTED|cancel|NS_BINDING_ABORTED", str(err), re.I):  # cancelled ≠ broken
+                    failed_assets[req.url] = str(err)
+        except Exception:
+            pass
+
+    page.on("response", on_response)
+    page.on("requestfailed", on_failed)
+    result = {"url": url, "status": None, "error": None, "data": None, "failed_assets": failed_assets}
+    try:
+        resp = await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+        result["status"] = resp.status if resp else None
+        result["final_url"] = page.url
+        if resp and resp.status >= 400:
+            return result
+        try:
+            await page.wait_for_load_state("load", timeout=20000)
+        except Exception:
+            pass
+        await page.evaluate(AUTO_SCROLL)
+        try:
+            await page.wait_for_load_state("networkidle", timeout=6000)
+        except Exception:
+            pass
+        result["data"] = await page.evaluate(EXTRACT_JS)
+    except Exception as e:
+        result["error"] = str(e).splitlines()[0][:300]
+    finally:
+        await page.close()
+    return result
+
+
+async def crawl_device(pw, browser, cfg, device_name, urls):
+    dcfg = cfg["devices"][device_name]
+    if browser is None:
+        return {u: {"url": u, "status": None, "error": "browser unavailable", "data": None,
+                    "failed_assets": {}} for u in urls}
+    if dcfg.get("playwright_device"):
+        opts = dict(pw.devices[dcfg["playwright_device"]])
+    else:
+        opts = {"viewport": dcfg["viewport"], "user_agent": UA}
+    opts.pop("default_browser_type", None)
+    context = await browser.new_context(**opts, locale="en-IN", timezone_id="Asia/Kolkata")
+    sem = asyncio.Semaphore(cfg.get("concurrency", 4))
+    timeout_ms = cfg.get("page_timeout_seconds", 60) * 1000
+    results = {}
+    done = 0
+
+    async def one(u):
+        nonlocal done
+        async with sem:
+            r = await crawl_page(context, u, timeout_ms)
+            if r["error"] or (r["status"] and r["status"] >= 400 and r["status"] != 404):
+                await asyncio.sleep(3)
+                r = await crawl_page(context, u, timeout_ms)  # one retry
+            results[u] = r
+            done += 1
+            if done % 20 == 0 or done == len(urls):
+                log(f"  {device_name}: {done}/{len(urls)} pages")
+
+    await asyncio.gather(*(one(u) for u in urls))
+    await context.close()
+    return results
+
+
+# --------------------------------------------------------------------------- http checks
+class LinkChecker:
+    def __init__(self, session, site, concurrency=8):
+        self.session = session
+        self.site_host = urlparse(site).netloc
+        self.cache = {}
+        self.sem = asyncio.Semaphore(concurrency)
+
+    def internal(self, url):
+        h = urlparse(url).netloc
+        return h == self.site_host or h.endswith("cdn.shopify.com") or h.endswith("shopify.com")
+
+    async def _fetch(self, url):
+        last = None
+        for attempt in range(3):
+            try:
+                async with self.sem:
+                    method = "HEAD" if attempt == 0 else "GET"
+                    async with self.session.request(method, url, allow_redirects=True,
+                                                    timeout=aiohttp.ClientTimeout(total=30)) as r:
+                        if r.status == 429:
+                            wait = float(r.headers.get("Retry-After", 5 * (attempt + 1)))
+                            await asyncio.sleep(min(wait, 30))
+                            last = {"status": 429, "final": str(r.url), "ctype": ""}
+                            continue
+                        if method == "HEAD" and r.status in (400, 403, 404, 405, 501):
+                            last = {"status": r.status, "final": str(r.url), "ctype": r.headers.get("Content-Type", "")}
+                            continue  # confirm with GET — some servers reject HEAD
+                        if method == "GET":
+                            await r.content.read(2048)
+                        return {"status": r.status, "final": str(r.url),
+                                "ctype": r.headers.get("Content-Type", ""),
+                                "length": r.headers.get("Content-Length")}
+            except Exception as e:
+                last = {"status": None, "error": type(e).__name__ + ": " + str(e)[:120], "final": url, "ctype": ""}
+                await asyncio.sleep(2)
+        return last
+
+    async def check(self, url):
+        if url not in self.cache:
+            self.cache[url] = asyncio.ensure_future(self._fetch(url))
+        return await self.cache[url]
+
+    def verdict(self, url, res, kind="link"):
+        """Return a problem string, or None if fine."""
+        if res is None:
+            return "could not be checked"
+        st = res.get("status")
+        internal = self.internal(url)
+        if st is None:
+            return f"unreachable ({res.get('error', 'no response')})"
+        if internal:
+            if st >= 400:
+                return f"HTTP {st}"
+            if kind == "image" and res.get("ctype") and not res["ctype"].startswith("image") \
+                    and "octet-stream" not in res["ctype"]:
+                return f"not an image (served as {res['ctype'].split(';')[0]})"
+            if kind == "image" and res.get("length") == "0":
+                return "empty file (0 bytes)"
+            return None
+        # external sites often block bots (403/429/999); only flag clear breakage
+        if st in (404, 410) or st >= 500:
+            return f"HTTP {st}"
+        return None
+
+
+# --------------------------------------------------------------------------- analysis
+def analyse(cfg, urls, crawls, checker_results, checker):
+    """Turn raw crawl data into a flat issue list."""
+    issues = []
+
+    def add(url, device, section, severity, issue, detail=""):
+        issues.append({
+            "product": handle_of(url), "url": url, "device": device,
+            "section": SECTION_NAMES[section], "severity": severity,
+            "issue": issue, "detail": detail,
+        })
+
+    def img_issue(url, device, section, im, label):
+        if not im["src"]:
+            add(url, device, section, "BROKEN", f"{label}: image has no source", "")
+            return
+        res = checker_results.get(im["src"])
+        v = checker.verdict(im["src"], res, "image")
+        if v:
+            add(url, device, section, "BROKEN", f"{label}: image {v}", im["src"])
+        elif im["complete"] and im["naturalWidth"] == 0 and ".svg" not in im["src"].lower():
+            add(url, device, section, "BROKEN", f"{label}: image doesn't render in the browser", im["src"])
+
+    def link_issue(url, device, section, href, label, expect_product=False):
+        if not href:
+            add(url, device, section, "BROKEN", f"'{label}' has no link", "")
+            return
+        res = checker_results.get(href)
+        v = checker.verdict(href, res)
+        if v:
+            add(url, device, section, "BROKEN", f"'{label}' link: {v}", href)
+        elif expect_product and res and "/products/" not in urlparse(res["final"]).path:
+            add(url, device, section, "BROKEN", f"'{label}' redirects away from a product page", f"{href} → {res['final']}")
+
+    by_device_handle = defaultdict(dict)  # device -> handle -> data
+    for device, res in crawls.items():
+        for u, r in res.items():
+            if r.get("data"):
+                by_device_handle[device][handle_of(u)] = r["data"]
+
+    for device, res in crawls.items():
+        for url in urls:
+            r = res.get(url)
+            ck = checks_for(cfg, url)
+            if r is None:
+                continue
+            if r["status"] and r["status"] >= 400:
+                add(url, device, "page", "BROKEN", f"Product page returns HTTP {r['status']}", url)
+                continue
+            if not r.get("data") and r.get("error") == "browser unavailable":
+                continue
+            if not r.get("data"):
+                add(url, device, "page", "CHECK", "Page couldn't be scanned (timed out or errored)", r.get("error") or "")
+                continue
+            if r.get("final_url") and handle_of(r["final_url"]) != handle_of(url):
+                add(url, device, "page", "CHECK", "Product URL redirects to a different page", r["final_url"])
+            s = r["data"]["sections"]
+
+            # 1. Listing images
+            g = s["gallery"]
+            if not g["present"] or len(g["main"]) < ck["gallery"].get("min_images", 1):
+                add(url, device, "gallery", "MISSING", "No listing images in the product gallery")
+            for i, im in enumerate(g["main"], 1):
+                img_issue(url, device, "gallery", im, f"Gallery image {i}")
+            for i, im in enumerate([t for t in g["thumbs"] if t["visible"]], 1):
+                img_issue(url, device, "gallery", im, f"Thumbnail {i}")
+
+            # 2. Swatches
+            for key, label in (("flavours", "flavour"), ("weights", "weight")):
+                sec = s[key]
+                items = sec["items"]
+                if not items:
+                    if ck[key].get("expected", True):
+                        add(url, device, key, "MISSING", f"No {label} options on this page")
+                    continue
+                if sec.get("visible") is False:
+                    add(url, device, key, "MISSING", f"{label.title()} options exist but are hidden on {dl(device)}")
+                actives = [it for it in items if it["active"]]
+                if len(actives) == 0:
+                    add(url, device, key, "CHECK", f"No {label} is shown as selected")
+                elif len(actives) > 1:
+                    add(url, device, key, "CHECK", f"{len(actives)} {label}s shown as selected",
+                        ", ".join(a["label"] for a in actives))
+                elif actives[0]["absHref"] and handle_of(actives[0]["absHref"]) != handle_of(url):
+                    add(url, device, key, "CHECK", f"Selected {label} '{actives[0]['label']}' links to a different product",
+                        actives[0]["absHref"])
+                labels = defaultdict(list)
+                for it in items:
+                    labels[handle_of(it["absHref"])].append(it["label"])
+                    if not it["label"]:
+                        add(url, device, key, "CHECK", f"A {label} option has no name", it["absHref"])
+                    link_issue(url, device, key, it["absHref"], it["label"] or label, expect_product=True)
+                    if it.get("img"):
+                        img_issue(url, device, key, it["img"], f"'{it['label']}' swatch")
+                for h, labs in labels.items():
+                    if len(labs) > 1 and h:
+                        add(url, device, key, "CHECK", f"Different {label}s link to the same page", f"{', '.join(labs)} → {h}")
+
+            # 3. Key benefits
+            kb = s["keyBenefits"]
+            if not kb["present"] or not kb["visibleCopy"]:
+                if ck["key_benefits"].get("expected", True):
+                    add(url, device, "keyBenefits", "MISSING",
+                        "Key benefits section missing" if not kb["present"] else f"Key benefits not shown on {dl(device)}")
+            else:
+                exp = ck["key_benefits"].get("expected_count")
+                if exp and len(kb["slides"]) < exp:
+                    add(url, device, "keyBenefits", "MISSING", f"Only {len(kb['slides'])} of {exp} key benefits")
+                for i, sl in enumerate(kb["slides"], 1):
+                    if sl["img"]:
+                        img_issue(url, device, "keyBenefits", sl["img"], f"Benefit {i}")
+                    elif not sl["text"]:
+                        add(url, device, "keyBenefits", "MISSING", f"Benefit {i} is empty")
+
+            # 4. Lab reports
+            lab = s["labReports"]
+            lr = ck["lab_reports"]
+            if not lab["present"]:
+                if lr.get("expected", True):
+                    add(url, device, "labReports", "MISSING", "Lab reports section missing")
+            else:
+                have = {l["label"].strip().lower(): l for l in lab["links"]}
+                for req in lr.get("required_links") or []:
+                    if req.lower() not in have:
+                        add(url, device, "labReports", "MISSING", f"'{req}' link missing")
+                for l in lab["links"]:
+                    link_issue(url, device, "labReports", l["absHref"], l["label"] or "lab report")
+
+            # 5. A+ content
+            ap = s["aplus"]
+            shown_ap = [im for im in ap["images"] if im["visible"]]
+            if not ap["present"] or len(shown_ap) < ck["aplus"].get("min_images", 1):
+                if ck["aplus"].get("expected", True):
+                    add(url, device, "aplus", "MISSING", f"No A+ content images shown on {dl(device)}")
+            for i, im in enumerate(shown_ap, 1):
+                img_issue(url, device, "aplus", im, f"A+ image {i}")
+
+            # Other images that failed while the page loaded, outside the sections above
+            section_srcs = set()
+            for im in g["main"] + g["thumbs"] + ap["images"]:
+                section_srcs.add(im["src"])
+            for sl in kb["slides"]:
+                if sl["img"]:
+                    section_srcs.add(sl["img"]["src"])
+            for k in ("flavours", "weights"):
+                for it in s[k]["items"]:
+                    if it.get("img"):
+                        section_srcs.add(it["img"]["src"])
+            for a_url, why in r["failed_assets"].items():
+                if a_url not in section_srcs and checker.internal(a_url):
+                    add(url, device, "other", "BROKEN", f"Image failed to load ({why})", a_url)
+
+            # Other links on the page (desktop only — same links on mobile)
+            if device == "desktop":
+                section_links = {it["absHref"] for k in ("flavours", "weights") for it in s[k]["items"]}
+                section_links |= {l["absHref"] for l in lab["links"]}
+                seen = set()
+                for l in r["data"]["links"]:
+                    h = l["absHref"].split("#")[0]
+                    if not h or SKIP_LINK.match(l["href"] or "") or h in section_links or h in seen:
+                        continue
+                    seen.add(h)
+                    v = checker.verdict(h, checker_results.get(h))
+                    if v:
+                        add(url, device, "other", "BROKEN", f"Link '{l['label'] or h}': {v}", h)
+
+    # Interlinking — do the swatches point at each other consistently?
+    for device, pages in by_device_handle.items():
+        for h, data in pages.items():
+            url = data["url"]
+            for key, label in (("flavours", "flavour"), ("weights", "weight")):
+                for it in data["sections"][key]["items"]:
+                    th = handle_of(it["absHref"])
+                    if it["active"] or th == h or th not in pages:
+                        continue
+                    target = pages[th]["sections"][key]["items"]
+                    t_active = [t for t in target if t["active"]]
+                    if t_active and it["label"] and t_active[0]["label"].strip().lower() != it["label"].strip().lower():
+                        add(url, device, key, "CHECK",
+                            f"'{it['label']}' opens a page where '{t_active[0]['label']}' is selected", it["absHref"])
+                    if target and h not in {handle_of(t["absHref"]) for t in target}:
+                        add(url, device, key, "CHECK",
+                            f"'{it['label']}' page doesn't link back to this {label}",
+                            f"{it['absHref']} has {len(target)} {label}s, none pointing here")
+
+    # de-duplicate
+    uniq, keys = [], set()
+    for i in issues:
+        k = (i["url"], i["device"], i["section"], i["issue"], i["detail"])
+        if k not in keys:
+            keys.add(k)
+            i["key"] = "|".join(k)
+            uniq.append(i)
+    return uniq
+
+
+def collect_urls(crawls):
+    imgs, links = set(), set()
+    for res in crawls.values():
+        for r in res.values():
+            d = r.get("data")
+            if not d:
+                continue
+            s = d["sections"]
+            g = s["gallery"]
+            for im in g["main"] + g["thumbs"] + s["aplus"]["images"]:
+                if im["src"]:
+                    imgs.add(im["src"])
+            for sl in s["keyBenefits"]["slides"]:
+                if sl["img"] and sl["img"]["src"]:
+                    imgs.add(sl["img"]["src"])
+            for k in ("flavours", "weights"):
+                for it in s[k]["items"]:
+                    if it["absHref"]:
+                        links.add(it["absHref"])
+                    if it.get("img") and it["img"]["src"]:
+                        imgs.add(it["img"]["src"])
+            for l in s["labReports"]["links"]:
+                if l["absHref"]:
+                    links.add(l["absHref"])
+            for l in d["links"]:
+                h = (l["absHref"] or "").split("#")[0]
+                if h and not SKIP_LINK.match(l["href"] or "") and h.startswith("http"):
+                    links.add(h)
+    return imgs, links
+
+
+# --------------------------------------------------------------------------- main
+async def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", default=str(ROOT / "config.yaml"))
+    ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--out", default=str(ROOT / "output"))
+    ap.add_argument("--state", default=str(ROOT / "state" / "last_run.json"))
+    ap.add_argument("--no-notify", action="store_true")
+    args = ap.parse_args()
+
+    cfg = load_config(args.config)
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    started = time.time()
+    run_at = datetime.now(IST)
+
+    headers = {"User-Agent": UA}
+    async with aiohttp.ClientSession(headers=headers) as session:
+        urls = await discover(cfg, session)
+        if args.limit:
+            urls = urls[: args.limit]
+        log(f"{len(urls)} product pages to scan on {', '.join(cfg['devices'])}")
+
+        crawls = {}
+        notes = []
+        async with async_playwright() as pw:
+            browsers = {}
+            for device, dcfg in cfg["devices"].items():
+                engine = dcfg.get("browser", "chromium")
+                if engine not in browsers:
+                    try:
+                        launcher = getattr(pw, engine)
+                        browsers[engine] = await launcher.launch(
+                            args=["--disable-dev-shm-usage"] if engine == "chromium" else [])
+                    except Exception as e:
+                        log(f"Couldn't start {engine}: {str(e).splitlines()[0]}")
+                        browsers[engine] = None
+                        notes.append(f"{engine} browser couldn't start — {device} pages weren't scanned this run")
+                log(f"Scanning {device} ({engine})…")
+                crawls[device] = await crawl_device(pw, browsers[engine], cfg, device, urls)
+            for b in browsers.values():
+                if b:
+                    await b.close()
+
+        imgs, links = collect_urls(crawls)
+        log(f"Checking {len(imgs)} images and {len(links)} links…")
+        checker = LinkChecker(session, cfg["site"])
+        targets = list(imgs | links)
+        results = await asyncio.gather(*(checker.check(u) for u in targets))
+        checker_results = dict(zip(targets, results))
+
+    issues = analyse(cfg, urls, crawls, checker_results, checker)
+
+    # compare with the previous run
+    state_path = Path(args.state)
+    prev_keys, prev_issues = set(), []
+    if state_path.exists():
+        try:
+            st = json.loads(state_path.read_text())
+            prev_issues = st.get("issues", [])
+            prev_keys = set(st.get("issue_keys", [])) or {i["key"] for i in prev_issues}
+        except Exception:
+            pass
+    cur_keys = {i["key"] for i in issues}
+    for i in issues:
+        i["new"] = bool(prev_keys) and i["key"] not in prev_keys
+    fixed = [i for i in prev_issues if i["key"] not in cur_keys]
+    resolved = len(prev_keys - cur_keys) if prev_keys else 0
+
+    pages_ok = {d: sum(1 for r in res.values() if r.get("data")) for d, res in crawls.items()}
+    meta = {
+        "site": cfg["site"],
+        "run_at": run_at.strftime("%d %b %Y, %I:%M %p IST"),
+        "duration_min": round((time.time() - started) / 60, 1),
+        "products": len(urls),
+        "pages_scanned": pages_ok,
+        "devices": list(cfg["devices"]),
+        "assets_checked": len(imgs),
+        "links_checked": len(links),
+        "notes": notes,
+        "first_run": not prev_keys and not state_path.exists(),
+        "new": sum(1 for i in issues if i["new"]),
+        "resolved": resolved,
+        "run_url": (f"{os.environ['GITHUB_SERVER_URL']}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ['GITHUB_RUN_ID']}"
+                    if os.environ.get("GITHUB_RUN_ID") else ""),
+    }
+
+    # outputs
+    (out / "issues.json").write_text(json.dumps({"meta": meta, "issues": issues}, indent=1))
+    with open(out / "issues.csv", "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=["severity", "section", "device", "product", "issue", "detail", "url", "new"])
+        w.writeheader()
+        for i in issues:
+            w.writerow({k: i[k] for k in w.fieldnames})
+    xlsx_path = out / f"BeastLife-PDP-check-{run_at.strftime('%Y-%m-%d-%H%M')}.xlsx"
+    report.write_xlsx(meta, issues, fixed, xlsx_path)
+    html_path = out / "report.html"
+    html_path.write_text(report.render(meta, issues), encoding="utf-8")
+    summary = report.summary_text(meta, issues)
+    (out / "summary.txt").write_text(summary)
+    print("\n" + summary + "\n")
+
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    state_path.write_text(json.dumps({"run_at": meta["run_at"], "issue_keys": sorted(cur_keys),
+                                       "issues": [{k: i[k] for k in ("key", "severity", "section", "device", "product", "issue", "detail", "url")} for i in issues]}, indent=0))
+
+    if not args.no_notify:
+        notify.send_all(meta, issues, summary, xlsx_path, html_path)
+    log(f"Done in {meta['duration_min']} min — {len(issues)} issues. Report: {html_path}")
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

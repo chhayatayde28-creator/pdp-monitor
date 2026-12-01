@@ -1,0 +1,58 @@
+# BeastLife product-page monitor — settings
+site: https://beastlife.in
+
+# Where product URLs come from: "sitemap" (live, published pages) or "products_json"
+discovery: sitemap
+
+# Leave empty to scan everything. Use for testing, e.g. [ "/products/super-micronized-creatine-monohydrate-249g" ]
+only_urls: []
+
+# Skip products whose URL contains any of these (gift cards, upsell add-ons, etc.)
+exclude_url_contains:
+  - gift-card
+  - upsell
+
+# Pages open in parallel per device. Keep it modest so the store doesn't throttle you.
+concurrency: 4
+page_timeout_seconds: 60
+
+# Each page is checked once per device below.
+devices:
+  desktop:
+    browser: chromium
+    viewport: { width: 1440, height: 900 }
+  android:
+    browser: chromium                # Chrome on Android
+    playwright_device: "Pixel 7"
+  ios:
+    browser: webkit                  # Safari's engine — what every iPhone browser uses
+    playwright_device: "iPhone 15"
+
+checks:
+  gallery:
+    min_images: 1
+  flavours:
+    expected: false         # products with no flavour variations are skipped, not flagged
+  weights:
+    expected: false         # products with no weight variations are skipped, not flagged
+  key_benefits:
+    expected: true
+    expected_count: 4       # icons in the Key Benefits strip
+  lab_reports:
+    expected: true
+    required_links:         # each must exist and open
+      - Lab Report
+      - FSSAI LICENSE
+      - USFDA REGISTRATION
+      - HACCP
+      - View All
+  aplus:
+    expected: true
+    min_images: 1
+
+# Per-product overrides, matched on URL substring. Example: capsules have no flavours.
+# overrides:
+#   - match: "-capsules-"
+#     flavours: { expected: false }
+#     weights: { expected: false }
+overrides: []
