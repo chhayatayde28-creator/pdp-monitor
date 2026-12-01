@@ -15,7 +15,7 @@ from email.message import EmailMessage
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
-def send_all(meta, issues, summary, xlsx_path, html_path):
+def send_all(meta, issues, summary, xlsx_path, html_path, fixed=None):
     user = os.environ.get("SMTP_USER", "").strip()
     pw = os.environ.get("SMTP_PASS", "").strip()
     to = os.environ.get("EMAIL_TO", "").strip()
@@ -35,6 +35,8 @@ def send_all(meta, issues, summary, xlsx_path, html_path):
     msg["From"] = os.environ.get("EMAIL_FROM", "").strip() or user
     msg["To"] = to
     msg.set_content(summary + "\n\nExcel sheet attached (tabs: Summary, All issues, New issues, Fixed).")
+    from report import email_html
+    msg.add_alternative(email_html(meta, issues, fixed or []), subtype="html")
     maintype, subtype = XLSX.split("/")
     msg.add_attachment(xlsx_path.read_bytes(), maintype=maintype, subtype=subtype, filename=xlsx_path.name)
     msg.add_attachment(html_path.read_bytes(), maintype="text", subtype="html", filename="PDP-report.html")
