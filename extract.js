@@ -2,6 +2,15 @@
 // monitor checks. Only what is visible at the current viewport counts as "shown".
 () => {
   const abs = (u) => { try { return u ? new URL(u, location.href).href : ''; } catch (e) { return u || ''; } };
+  // Links: drop tracking parameters Shopify adds to recommendation links (pr_*, _pos, _sid…)
+  const linkAbs = (u) => {
+    const a = abs(u);
+    try {
+      const x = new URL(a);
+      [...x.searchParams.keys()].forEach((k) => { if (/^(pr_|_pos|_sid|_ss|_psq|_fid|_v$|utm_)/.test(k)) x.searchParams.delete(k); });
+      return x.href;
+    } catch (e) { return a; }
+  };
   const visible = (el) => {
     if (!el) return false;
     let n = el;
@@ -14,22 +23,26 @@
   };
   // The URL this device will actually show: loaded src, else the <picture> source
   // whose media query matches, else srcset/src/data-src.
+  // data: URIs are lazy-load placeholders, not the real image — look past them.
+  const real = (u) => (u && !/^data:/i.test(u.trim())) ? u : '';
   const effectiveSrc = (i) => {
-    if (i.currentSrc) return abs(i.currentSrc);
+    if (real(i.currentSrc)) return abs(i.currentSrc);
     const pic = i.closest('picture');
     if (pic) {
       for (const s of pic.querySelectorAll('source')) {
         if (!s.media || matchMedia(s.media).matches) {
-          const first = (s.getAttribute('srcset') || '').split(',')[0].trim().split(' ')[0];
+          const first = real((s.getAttribute('srcset') || s.getAttribute('data-srcset') || '').split(',')[0].trim().split(' ')[0]);
           if (first) return abs(first);
         }
       }
     }
-    const ss = (i.getAttribute('srcset') || i.getAttribute('data-srcset') || '').split(',').pop().trim().split(' ')[0];
-    return abs(i.getAttribute('src') || i.getAttribute('data-src') || ss || '');
+    const pick = (v) => real((v || '').split(',').pop().trim().split(' ')[0]);
+    return abs(real(i.getAttribute('data-src')) || pick(i.getAttribute('data-srcset')) || pick(i.getAttribute('srcset'))
+      || real(i.getAttribute('src')) || '');
   };
   const img = (i) => ({
     src: effectiveSrc(i),
+    placeholder: /^data:/i.test((i.currentSrc || i.getAttribute('src') || '').trim()),
     alt: i.getAttribute('alt') || '',
     complete: i.complete,
     naturalWidth: i.naturalWidth,
@@ -60,7 +73,7 @@
     }).map((a) => ({
       label: text(a) || (a.querySelector('img') ? a.querySelector('img').alt : ''),
       href: a.getAttribute('href') || '',
-      absHref: abs(a.getAttribute('href')),
+      absHref: linkAbs(a.getAttribute('href')),
       active: a.classList.contains('active') || a.getAttribute('aria-current') === 'page',
       img: a.querySelector('img') ? img(a.querySelector('img')) : null,
     })) : [],
@@ -74,7 +87,7 @@
     items: packRoot ? [...packRoot.querySelectorAll('.bf-pack__opt')].map((a) => ({
       label: text(a.querySelector('.bf-pack__weight')) || text(a).split(' ').slice(0, 2).join(' '),
       href: a.getAttribute('href') || '',
-      absHref: abs(a.getAttribute('href')),
+      absHref: linkAbs(a.getAttribute('href')),
       active: a.classList.contains('is-selected') || a.classList.contains('active'),
       tag: a.tagName,
       img: a.querySelector('img') ? img(a.querySelector('img')) : null,
@@ -101,7 +114,7 @@
   out.sections.labReports = {
     present: !!labWrap,
     links: labWrap ? [...labWrap.querySelectorAll('a')].map((a) => ({
-      label: text(a), href: a.getAttribute('href') || '', absHref: abs(a.getAttribute('href')),
+      label: text(a), href: a.getAttribute('href') || '', absHref: linkAbs(a.getAttribute('href')),
     })) : [],
   };
 
@@ -114,7 +127,7 @@
 
   // Everything else: every link on the page
   out.links = [...document.querySelectorAll('a[href]')].map((a) => ({
-    href: a.getAttribute('href'), absHref: abs(a.getAttribute('href')), label: text(a).slice(0, 60),
+    href: a.getAttribute('href'), absHref: linkAbs(a.getAttribute('href')), label: text(a).slice(0, 60),
   }));
   return out;
 }

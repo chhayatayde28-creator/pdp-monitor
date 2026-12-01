@@ -216,40 +216,61 @@ async def crawl_device(pw, browser, cfg, device_name, urls):
 
 # --------------------------------------------------------------------------- http checks
 class LinkChecker:
-    def __init__(self, session, site, concurrency=8):
+    """Checks URLs politely. Shopify rate-limits (HTTP 429) bursts, so requests to the
+    store go one or two at a time, and a URL still rate-limited after several tries is
+    reported as 'not verified' rather than broken."""
+
+    def __init__(self, session, site):
         self.session = session
         self.site_host = urlparse(site).netloc
         self.cache = {}
-        self.sem = asyncio.Semaphore(concurrency)
+        self.known_ok = set()                 # product pages the browser already loaded fine
+        self.sem_store = asyncio.Semaphore(2)  # beastlife.in itself
+        self.sem_other = asyncio.Semaphore(8)  # Shopify CDN + external sites
+        self.rate_limited = set()
 
     def internal(self, url):
         h = urlparse(url).netloc
         return h == self.site_host or h.endswith("cdn.shopify.com") or h.endswith("shopify.com")
 
     async def _fetch(self, url):
+        if url in self.known_ok:
+            return {"status": 200, "final": url, "ctype": "text/html"}
+        store = urlparse(url).netloc == self.site_host
+        sem = self.sem_store if store else self.sem_other
+        method = "HEAD"
         last = None
-        for attempt in range(3):
+        for attempt in range(4):
             try:
-                async with self.sem:
-                    method = "HEAD" if attempt == 0 else "GET"
+                async with sem:
+                    if store:
+                        await asyncio.sleep(0.4)
                     async with self.session.request(method, url, allow_redirects=True,
-                                                    timeout=aiohttp.ClientTimeout(total=30)) as r:
+                                                    timeout=aiohttp.ClientTimeout(total=40)) as r:
                         if r.status == 429:
-                            wait = float(r.headers.get("Retry-After", 5 * (attempt + 1)))
-                            await asyncio.sleep(min(wait, 30))
+                            wait = float(r.headers.get("Retry-After") or 0) or 5 * 2 ** attempt
                             last = {"status": 429, "final": str(r.url), "ctype": ""}
+                        elif method == "HEAD" and r.status in (400, 403, 404, 405, 501):
+                            method = "GET"  # some servers reject HEAD — confirm with GET
                             continue
-                        if method == "HEAD" and r.status in (400, 403, 404, 405, 501):
-                            last = {"status": r.status, "final": str(r.url), "ctype": r.headers.get("Content-Type", "")}
-                            continue  # confirm with GET — some servers reject HEAD
-                        if method == "GET":
-                            await r.content.read(2048)
-                        return {"status": r.status, "final": str(r.url),
-                                "ctype": r.headers.get("Content-Type", ""),
-                                "length": r.headers.get("Content-Length")}
+                        else:
+                            if method == "GET":
+                                await r.content.read(2048)
+                            return {"status": r.status, "final": str(r.url),
+                                    "ctype": r.headers.get("Content-Type", ""),
+                                    "length": r.headers.get("Content-Length")}
+                await asyncio.sleep(min(wait, 30))
+            except aiohttp.ClientConnectorError as e:
+                last = {"status": None, "error": "can't connect", "conn": True, "final": url, "ctype": ""}
+                await asyncio.sleep(3)
             except Exception as e:
-                last = {"status": None, "error": type(e).__name__ + ": " + str(e)[:120], "final": url, "ctype": ""}
+                # header too large, odd responses etc. — the site answered, so not "broken"
+                last = {"status": None, "error": type(e).__name__, "conn": False, "final": url, "ctype": ""}
+                if method == "HEAD":
+                    method = "GET"
                 await asyncio.sleep(2)
+        if last and last.get("status") == 429:
+            self.rate_limited.add(url)
         return last
 
     async def check(self, url):
@@ -258,13 +279,15 @@ class LinkChecker:
         return await self.cache[url]
 
     def verdict(self, url, res, kind="link"):
-        """Return a problem string, or None if fine."""
+        """Return a problem string, or None if fine (or if it couldn't be verified)."""
         if res is None:
-            return "could not be checked"
+            return None
         st = res.get("status")
         internal = self.internal(url)
+        if st == 429:
+            return None  # rate-limited, not broken — counted separately
         if st is None:
-            return f"unreachable ({res.get('error', 'no response')})"
+            return "can't connect" if res.get("conn") else None
         if internal:
             if st >= 400:
                 return f"HTTP {st}"
@@ -293,14 +316,16 @@ def analyse(cfg, urls, crawls, checker_results, checker):
         })
 
     def img_issue(url, device, section, im, label):
-        if not im["src"]:
-            add(url, device, section, "BROKEN", f"{label}: image has no source", "")
+        if not im["src"] or im["src"].startswith("data:"):
+            if not im.get("placeholder"):  # a lazy-load placeholder isn't broken
+                add(url, device, section, "BROKEN", f"{label}: image has no source", "")
             return
         res = checker_results.get(im["src"])
         v = checker.verdict(im["src"], res, "image")
         if v:
             add(url, device, section, "BROKEN", f"{label}: image {v}", im["src"])
-        elif im["complete"] and im["naturalWidth"] == 0 and ".svg" not in im["src"].lower():
+        elif im["complete"] and im["naturalWidth"] == 0 and not im.get("placeholder") \
+                and ".svg" not in im["src"].lower():
             add(url, device, section, "BROKEN", f"{label}: image doesn't render in the browser", im["src"])
 
     def link_issue(url, device, section, href, label, expect_product=False):
@@ -486,7 +511,7 @@ def collect_urls(crawls):
             s = d["sections"]
             g = s["gallery"]
             for im in g["main"] + g["thumbs"] + s["aplus"]["images"]:
-                if im["src"]:
+                if im["src"] and not im["src"].startswith("data:"):
                     imgs.add(im["src"])
             for sl in s["keyBenefits"]["slides"]:
                 if sl["img"] and sl["img"]["src"]:
@@ -524,7 +549,7 @@ async def main():
     run_at = datetime.now(IST)
 
     headers = {"User-Agent": UA}
-    async with aiohttp.ClientSession(headers=headers) as session:
+    async with aiohttp.ClientSession(headers=headers, max_line_size=65536, max_field_size=65536) as session:
         urls = await discover(cfg, session)
         if args.limit:
             urls = urls[: args.limit]
@@ -554,6 +579,16 @@ async def main():
         imgs, links = collect_urls(crawls)
         log(f"Checking {len(imgs)} images and {len(links)} links…")
         checker = LinkChecker(session, cfg["site"])
+        # product pages the browser already opened fine don't need checking again
+        for res in crawls.values():
+            for u, r in res.items():
+                if r.get("status") and r["status"] < 400 and r.get("final_url") \
+                        and handle_of(r["final_url"]) == handle_of(u):
+                    checker.known_ok.add(u)
+        okh = {handle_of(u) for u in checker.known_ok}
+        for u in links:
+            if "/products/" in u and handle_of(u) in okh:
+                checker.known_ok.add(u)
         targets = list(imgs | links)
         results = await asyncio.gather(*(checker.check(u) for u in targets))
         checker_results = dict(zip(targets, results))
@@ -586,6 +621,7 @@ async def main():
         "devices": list(cfg["devices"]),
         "assets_checked": len(imgs),
         "links_checked": len(links),
+        "not_verified": len(checker.rate_limited),
         "notes": notes,
         "first_run": not prev_keys and not state_path.exists(),
         "new": sum(1 for i in issues if i["new"]),

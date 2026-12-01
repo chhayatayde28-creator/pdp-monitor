@@ -51,6 +51,9 @@ def summary_text(meta, issues, top=8):
     for n in meta.get("notes") or []:
         lines.append("")
         lines.append("Note: " + n)
+    if meta.get("not_verified"):
+        lines.append("")
+        lines.append(f"{meta['not_verified']} links couldn't be verified (the store asked us to slow down) — not counted as broken.")
     skipped = {d: meta["products"] - n for d, n in meta["pages_scanned"].items() if meta["products"] - n}
     if skipped:
         lines.append("")
