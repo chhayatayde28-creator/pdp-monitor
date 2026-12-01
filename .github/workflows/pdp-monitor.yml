@@ -17,10 +17,18 @@ concurrency:
   group: pdp-monitor
   cancel-in-progress: false
 
+env:
+  SHARDS: "2"
+
 jobs:
   scan:
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        device: [desktop, android, ios]
+        shard: [1, 2]
     steps:
       - uses: actions/checkout@v4
 
@@ -32,9 +40,45 @@ jobs:
       - name: Install
         run: |
           pip install -r requirements.txt
-          python -m playwright install --with-deps chromium webkit
+          if [ "${{ matrix.device }}" = "ios" ]; then
+            python -m playwright install --with-deps webkit
+          else
+            python -m playwright install --with-deps chromium
+          fi
 
-      - name: Scan product pages
+      - name: Scan ${{ matrix.device }} (part ${{ matrix.shard }})
+        run: |
+          python monitor.py --devices "${{ matrix.device }}" --shard "${{ matrix.shard }}/${{ env.SHARDS }}" \
+            --raw-out raw ${{ github.event.inputs.limit && format('--limit {0}', github.event.inputs.limit) || '' }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: raw-${{ matrix.device }}-${{ matrix.shard }}
+          path: raw/
+          retention-days: 3
+
+  report:
+    needs: scan
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: raw-*
+          path: raw
+          merge-multiple: true
+
+      - name: Build report and email it
         env:
           SMTP_HOST: ${{ secrets.SMTP_HOST }}
           SMTP_PORT: ${{ secrets.SMTP_PORT }}
@@ -42,12 +86,7 @@ jobs:
           SMTP_PASS: ${{ secrets.SMTP_PASS }}
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
           EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
-        run: |
-          if [ -n "${{ github.event.inputs.limit }}" ]; then
-            python monitor.py --limit "${{ github.event.inputs.limit }}"
-          else
-            python monitor.py
-          fi
+        run: python monitor.py --from-raw raw
 
       - name: Keep report (30 days)
         if: always()
