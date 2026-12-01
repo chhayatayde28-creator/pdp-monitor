@@ -139,9 +139,13 @@ async def crawl_page(context, url, timeout_ms, blocked=None):
     failed_assets = {}  # url -> status / error
     blocked = blocked if blocked is not None else set()
 
+    seen_assets = {}  # url -> HTTP status, for every image the browser actually fetched
+
     def on_response(resp):
         try:
             rt = resp.request.resource_type
+            if rt in ("image", "media"):
+                seen_assets[resp.url] = resp.status
             if rt in ("image", "media") and resp.status >= 400:
                 failed_assets[resp.url] = f"HTTP {resp.status}"
         except Exception:
@@ -158,7 +162,8 @@ async def crawl_page(context, url, timeout_ms, blocked=None):
 
     page.on("response", on_response)
     page.on("requestfailed", on_failed)
-    result = {"url": url, "status": None, "error": None, "data": None, "failed_assets": failed_assets}
+    result = {"url": url, "status": None, "error": None, "data": None, "failed_assets": failed_assets,
+              "seen_assets": seen_assets}
     try:
         resp = await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
         result["status"] = resp.status if resp else None
@@ -245,8 +250,9 @@ class LinkChecker:
         self.site_host = urlparse(site).netloc
         self.cache = {}
         self.known_ok = set()                 # product pages the browser already loaded fine
+        self.known_status = {}                # images the browser already fetched -> status
         self.sem_store = asyncio.Semaphore(2)  # beastlife.in itself
-        self.sem_other = asyncio.Semaphore(8)  # Shopify CDN + external sites
+        self.sem_other = asyncio.Semaphore(16)  # Shopify CDN (incl. store/cdn/…) + external sites
         self.rate_limited = set()
 
     def internal(self, url):
@@ -256,7 +262,11 @@ class LinkChecker:
     async def _fetch(self, url):
         if url in self.known_ok:
             return {"status": 200, "final": url, "ctype": "text/html"}
-        store = urlparse(url).netloc == self.site_host
+        if url in self.known_status:
+            return {"status": self.known_status[url], "final": url, "ctype": "image/*"}
+        pu = urlparse(url)
+        # the store's /cdn/ paths are served by Shopify's CDN, not the store app — no need to throttle
+        store = pu.netloc == self.site_host and not pu.path.startswith("/cdn/")
         sem = self.sem_store if store else self.sem_other
         method = "HEAD"
         last = None
@@ -292,6 +302,15 @@ class LinkChecker:
         if last and last.get("status") == 429:
             self.rate_limited.add(url)
         return last
+
+    @staticmethod
+    def img_key(url):
+        """Same image at different sizes = one check (drop width/height/crop params)."""
+        pu = urlparse(url)
+        if "/cdn/shop/" in pu.path or pu.netloc.endswith("cdn.shopify.com"):
+            q = "&".join(x for x in pu.query.split("&") if x and not re.match(r"(width|height|crop|format|pad_color)=", x))
+            return pu._replace(query=q).geturl()
+        return url
 
     async def check(self, url):
         if url not in self.cache:
@@ -653,9 +672,28 @@ async def main():
         for u in links:
             if "/products/" in u and handle_of(u) in okh:
                 checker.known_ok.add(u)
-        targets = list(imgs | links)
+        for res in crawls.values():
+            for r in res.values():
+                for a, st in (r.get("seen_assets") or {}).items():
+                    if st and (a not in checker.known_status or st < checker.known_status[a]):
+                        checker.known_status[a] = st
+        # an image the browser fetched fine at one size is fine at every size
+        for a, st in list(checker.known_status.items()):
+            k = checker.img_key(a)
+            if st < 400 and k not in checker.known_status:
+                checker.known_status[k] = st
+        img_map = {u: (u if u in checker.known_status else checker.img_key(u)) for u in imgs}
+        to_check = set(img_map.values()) | links
+        need = [u for u in to_check if u not in checker.known_status and u not in checker.known_ok]
+        log(f"{len(imgs)} images ({len(set(img_map.values()))} unique files) and {len(links)} links; "
+            f"{len(need)} need a fresh check, the rest were already loaded by the browser")
+        t0 = time.time()
+        targets = list(to_check)
         results = await asyncio.gather(*(checker.check(u) for u in targets))
-        checker_results = dict(zip(targets, results))
+        by_target = dict(zip(targets, results))
+        checker_results = {u: by_target[img_map[u]] for u in imgs}
+        checker_results.update({u: by_target[u] for u in links})
+        log(f"Link/image checks took {round((time.time() - t0) / 60, 1)} min")
 
     issues = analyse(cfg, urls, crawls, checker_results, checker)
 
