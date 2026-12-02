@@ -2,7 +2,7 @@ name: PDP monitor
 
 on:
   schedule:
-    - cron: "30 3,15 * * *"   # 9:00 AM and 9:00 PM IST, every day
+    - cron: "13 2,14 * * *"   # 7:43 AM and 7:43 PM IST, every day
   workflow_dispatch:
     inputs:
       limit:
@@ -18,7 +18,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  SHARDS: "2"
+  SHARDS: "3"
 
 jobs:
   scan:
@@ -28,7 +28,7 @@ jobs:
       fail-fast: false
       matrix:
         device: [desktop, android, ios]
-        shard: [1, 2]
+        shard: [1, 2, 3]
     steps:
       - uses: actions/checkout@v4
 
