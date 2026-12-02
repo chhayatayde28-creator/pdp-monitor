@@ -2,7 +2,7 @@ name: PDP monitor
 
 on:
   schedule:
-    - cron: "13 2,14 * * *"   # 7:43 AM and 7:43 PM IST, every day
+    - cron: "13 2 * * *"   # 7:43 AM IST, once a day
   workflow_dispatch:
     inputs:
       limit:
@@ -18,9 +18,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  SHARDS: "3"
+  SHARDS: "3"   # each device's products are split across this many machines running at once
 
 jobs:
+  # Desktop, Android and iOS each scan a third of the products on their own machine, all at the same time.
   scan:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
@@ -57,6 +58,7 @@ jobs:
           path: raw/
           retention-days: 3
 
+  # Combines all parts, checks every image and link once, emails the report.
   report:
     needs: scan
     if: ${{ !cancelled() }}
