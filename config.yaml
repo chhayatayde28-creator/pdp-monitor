@@ -1,0 +1,105 @@
+# BeastLife product-page monitor — settings
+site: https://beastlife.in
+
+# Where product URLs come from: "sitemap" (live, published pages) or "products_json"
+discovery: sitemap
+
+# Leave empty to scan everything. Use for testing, e.g. [ "/products/super-micronized-creatine-monohydrate-249g" ]
+only_urls: []
+
+# Links/images to ignore completely — never checked, never reported.
+ignore_links_containing:
+  - /pages/annamrita
+
+# Skip products whose URL contains any of these (gift cards, upsell add-ons, etc.)
+exclude_url_contains:
+  - gift-card
+  - upsell
+
+# Pages open in parallel per device. Keep it modest so the store doesn't throttle you.
+concurrency: 2
+page_timeout_seconds: 60
+
+# Each page is checked once per device below.
+devices:
+  desktop:
+    browser: chromium
+    viewport: { width: 1440, height: 900 }
+  android:
+    browser: chromium                # Chrome on Android
+    playwright_device: "Pixel 7"
+  ios:
+    browser: webkit                  # Safari's engine — what every iPhone browser uses
+    playwright_device: "iPhone 15"
+
+checks:
+  gallery:
+    min_images: 1
+  flavours:
+    expected: false         # products with no flavour variations are skipped, not flagged
+  weights:
+    expected: false         # products with no weight variations are skipped, not flagged
+  key_benefits:
+    expected: true
+    expected_count: 4       # icons in the Key Benefits strip
+  lab_reports:
+    expected: true
+    required_links:         # each must exist and open
+      - Lab Report
+      - FSSAI LICENSE
+      - USFDA REGISTRATION
+      - HACCP
+      - View All
+  aplus:
+    expected: true
+    min_images: 1
+
+# Per-product overrides, matched on URL substring. Example: capsules have no flavours.
+# overrides:
+#   - match: "-capsules-"
+#     flavours: { expected: false }
+#     weights: { expected: false }
+overrides:
+  # Merchandise and accessories don't have supplement content (key benefits, lab reports, A+).
+  - match: "shaker"
+    key_benefits: { expected: false }
+    lab_reports: { expected: false }
+    aplus: { expected: false }
+  - match: "tumbler"
+    key_benefits: { expected: false }
+    lab_reports: { expected: false }
+    aplus: { expected: false }
+  - match: "flask"
+    key_benefits: { expected: false }
+    lab_reports: { expected: false }
+    aplus: { expected: false }
+  - match: "towel"
+    key_benefits: { expected: false }
+    lab_reports: { expected: false }
+    aplus: { expected: false }
+  - match: "gym-bag"
+    key_benefits: { expected: false }
+    lab_reports: { expected: false }
+    aplus: { expected: false }
+  - match: "t-shirt"
+    key_benefits: { expected: false }
+    lab_reports: { expected: false }
+    aplus: { expected: false }
+  - match: "sipper"
+    key_benefits: { expected: false }
+    lab_reports: { expected: false }
+    aplus: { expected: false }
+
+# Product categories for the report — each product goes in the first category whose words
+# appear in its name. Add or reorder lines to change the grouping. Leave this out to use the defaults.
+categories:
+  - ["Combos & bundles", 'combo|stack|\bduo\b|bundle|builder kit|gain train|beast box|crunch & cream box|\bpair\b|get 4 @|essentials pack|gymbro|\+ ?creatine']
+  - ["Merchandise & accessories", 'shaker|sipper|tumbler|flask|bottle|towel|t-shirt|\btee\b|gym bag|eye mask|wrist band|strap|belt|skipping rope|resistance|knee support|digital product']
+  - ["Mass gainer", 'gainer']
+  - ["Peanut butter & bars", 'peanut butter|\bbar\b|bars\b']
+  - ["Protein", 'whey|protein|sachet']
+  - ["Creatine", 'creatine']
+  - ["Pre-workout", 'pre[ -]?workout']
+  - ["BCAA", 'bcaa']
+  - ["L-Carnitine", 'carnitine']
+  - ["Wellness (capsules & gummies)", 'capsule|gummies|vitamin|liposomal|melatonin|omega|ginseng|shilajit|glutathione|garcislim|detox|testo|zma|magnesium']
